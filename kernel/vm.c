@@ -489,3 +489,123 @@ ismapped(pagetable_t pagetable, uint64 va)
   }
   return 0;
 }
+
+//
+// Assignment 3, part 1: looking at page tables.
+//
+// A Sv39 page table has three levels. Each page-table page holds 512
+// entries. An entry in the top level covers 1 GB (1 << 30 bytes), an
+// entry in the middle level covers 2 MB (1 << 21), and an entry in the
+// bottom level covers one 4 KB page (1 << 12).
+//
+
+// The trampoline and trapframe pages live at the very top of the
+// address space. vmprint skips them by stopping here.
+#define VMPRINT_END (MAXVA - 2 * PGSIZE)
+
+// An entry is a leaf if it has any of R, W or X set. Otherwise it
+// points to a page-table page one level down.
+static int
+is_leaf(pte_t pte)
+{
+  return (pte & (PTE_R | PTE_W | PTE_X)) != 0;
+}
+
+// Print one vmprint line. bars is the "| " prefix for the level.
+// %p prints "0x" and 16 hex digits with leading zeros, which is the
+// same thing as 0x%016lx.
+static void
+print_entry(char *bars, int index, uint64 va, pte_t pte)
+{
+  char flags[6] = ""; // stays empty unless this is a leaf
+
+  if (is_leaf(pte)) {
+    flags[0] = ' ';
+    flags[1] = (pte & PTE_R) ? 'R' : '-';
+    flags[2] = (pte & PTE_W) ? 'W' : '-';
+    flags[3] = (pte & PTE_X) ? 'X' : '-';
+    flags[4] = (pte & PTE_U) ? 'U' : '-';
+    flags[5] = 0;
+  }
+  printk("%s%d va=%p pte=%p pa=%p%s\n", bars, index, (void *)va, (void *)pte,
+         (void *)PTE2PA(pte), flags);
+}
+
+// Print every valid entry of a page table, going down into each
+// lower level as soon as we see it (depth first).
+// The loops go in index order, so the virtual addresses only grow.
+// Once we reach VMPRINT_END we can stop the whole walk.
+void
+vmprint(pagetable_t pt)
+{
+  printk("root %p\n", (void *)pt);
+
+  for (int i = 0; i < 512; i++) {
+    pte_t top = pt[i];
+    uint64 va_top = (uint64)i << 30;
+    if (va_top >= VMPRINT_END)
+      return;
+    if ((top & PTE_V) == 0)
+      continue;
+    print_entry("| ", i, va_top, top);
+    if (is_leaf(top))
+      continue;
+
+    pagetable_t middle = (pagetable_t)PTE2PA(top);
+    for (int j = 0; j < 512; j++) {
+      pte_t mid = middle[j];
+      uint64 va_mid = va_top + ((uint64)j << 21);
+      if (va_mid >= VMPRINT_END)
+        return;
+      if ((mid & PTE_V) == 0)
+        continue;
+      print_entry("| | ", j, va_mid, mid);
+      if (is_leaf(mid))
+        continue;
+
+      pagetable_t bottom = (pagetable_t)PTE2PA(mid);
+      for (int k = 0; k < 512; k++) {
+        pte_t pte = bottom[k];
+        uint64 va = va_mid + ((uint64)k << 12);
+        if (va >= VMPRINT_END)
+          return;
+        if ((pte & PTE_V) == 0)
+          continue;
+        print_entry("| | | ", k, va, pte);
+      }
+    }
+  }
+}
+
+// Count things for vmstat. Walks the same three levels as vmprint,
+// but over the whole table (trampoline and trapframe included).
+//   *resident: 4 KB pages below sz that are mapped
+//   *ptpages:  page-table pages, counting the root
+void
+vmcount(pagetable_t pt, uint64 sz, uint64 *resident, uint64 *ptpages)
+{
+  *resident = 0;
+  *ptpages = 1; // the root
+
+  for (int i = 0; i < 512; i++) {
+    pte_t top = pt[i];
+    if ((top & PTE_V) == 0 || is_leaf(top))
+      continue;
+    *ptpages += 1;
+
+    pagetable_t middle = (pagetable_t)PTE2PA(top);
+    for (int j = 0; j < 512; j++) {
+      pte_t mid = middle[j];
+      if ((mid & PTE_V) == 0 || is_leaf(mid))
+        continue;
+      *ptpages += 1;
+
+      pagetable_t bottom = (pagetable_t)PTE2PA(mid);
+      for (int k = 0; k < 512; k++) {
+        uint64 va = ((uint64)i << 30) + ((uint64)j << 21) + ((uint64)k << 12);
+        if ((bottom[k] & PTE_V) && va < sz)
+          *resident += 1;
+      }
+    }
+  }
+}
